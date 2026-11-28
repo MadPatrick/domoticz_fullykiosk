@@ -129,6 +129,9 @@ class BasePlugin:
         self.charger_api_error_logged = False
         self.api_error_logged = None
         self.imageID = 0
+        self.start_url = ""          # from the last getDeviceInfo, for Load Start URL
+        self.last_brightness = 100   # last non-zero dimmer level, for Brightness On
+        self.startup_battery_logged = False
 
         # Reuse TCP connections instead of opening a new one per request.
         # requests.Session is not guaranteed thread-safe and api_call() also
@@ -300,7 +303,6 @@ class BasePlugin:
 
         # Short heartbeat
         Domoticz.Heartbeat(self.heartbeat_interval)
-        self.log_startup_battery()
 
         # Create devices
         created_devices = []
@@ -434,17 +436,6 @@ class BasePlugin:
             return max(0, min(100, int(float(raw))))
         except (TypeError, ValueError):
             return None
-
-    def log_startup_battery(self):
-        info = self.api_call("getDeviceInfo", {"type":"json"})
-        if not info:
-            return
-
-        battery_level = self._battery_level_from_info(info)
-        if battery_level is None:
-            Domoticz.Error(f"Invalid battery level received from Fully Kiosk at startup: {info.get('batteryLevel')}")
-        else:
-            Domoticz.Log(f"Current battery level: {battery_level}%")
 
     # ---------------------------
     # Domoticz charger switch
@@ -717,21 +708,36 @@ class BasePlugin:
                 else:
                     Domoticz.Error("Failed to set motion sensor state on Fully Kiosk device")
             elif Unit == UNIT_LOADURL:
-                info = self.api_call("getDeviceInfo", {"type":"json"})
-                start_url = info.get("startUrl", "") if info else ""
+                # Use the start URL from the last poll; only ask the tablet
+                # when no poll has delivered one yet.
+                start_url = self.start_url
+                if not start_url:
+                    info = self.api_call("getDeviceInfo", {"type":"json"})
+                    start_url = info.get("startUrl", "") if info else ""
                 if not start_url:
                     Domoticz.Error("Load Start URL failed: no start URL received from Fully Kiosk")
                 elif self.api_call("loadUrl", {"url": start_url}) is not None:
                     Domoticz.Log(f"Load Start URL command sent: {start_url}")
                 else:
                     Domoticz.Error("Load Start URL failed on Fully Kiosk device")
-            elif Unit == UNIT_BRIGHTNESS and Command == "Set Level":
-                level = max(0, min(100, int(Level)))
+            elif Unit == UNIT_BRIGHTNESS and Command in ("Set Level", "On", "Off"):
+                if Command == "On":
+                    level = self.last_brightness
+                elif Command == "Off":
+                    level = 0
+                else:
+                    level = max(0, min(100, int(Level)))
                 value = _percent_to_fully_brightness(level)
                 result = self.api_call("setScreenBrightness", {"value": str(value)})
                 if result is not None:
+                    if level > 0:
+                        self.last_brightness = level
                     if UNIT_BRIGHTNESS in Devices:
-                        Devices[UNIT_BRIGHTNESS].Update(nValue=2 if level > 0 else 0, sValue=str(level))
+                        # Off keeps the last level in sValue, like a Domoticz dimmer.
+                        Devices[UNIT_BRIGHTNESS].Update(
+                            nValue=2 if level > 0 else 0,
+                            sValue=str(level if level > 0 else self.last_brightness),
+                        )
                 else:
                     Domoticz.Error("Failed to set brightness on Fully Kiosk device")
                 self.log(f"Set brightness to: {level}% ({value}/255)")
@@ -835,6 +841,12 @@ class BasePlugin:
             Devices[UNIT_SCREENSAVER].Update(nValue=1 if screensaver_on else 0, sValue="On" if screensaver_on else "Off")
             self.log(f"Screensaver: {screensaver_on}")
 
+        self.start_url = info.get("startUrl", "") or self.start_url
+
+        if not self.startup_battery_logged and battery_level is not None:
+            Domoticz.Log(f"Current battery level: {battery_level}%")
+            self.startup_battery_logged = True
+
         # Battery
         if UNIT_BATTERY in Devices and battery_level is not None:
             Devices[UNIT_BATTERY].Update(nValue=battery_level, sValue=str(battery_level))
@@ -859,7 +871,12 @@ class BasePlugin:
             except (TypeError, ValueError):
                 self.log(f"Invalid screenBrightness: {info.get('screenBrightness')}")
             else:
-                Devices[UNIT_BRIGHTNESS].Update(nValue=2 if brightness > 0 else 0, sValue=str(brightness))
+                if brightness > 0:
+                    self.last_brightness = brightness
+                Devices[UNIT_BRIGHTNESS].Update(
+                    nValue=2 if brightness > 0 else 0,
+                    sValue=str(brightness if brightness > 0 else self.last_brightness),
+                )
                 self.log(f"Brightness: {brightness}%")
 
     def onStop(self):

@@ -1,6 +1,6 @@
 # 🏠 Fully Kiosk Browser Plugin for Domoticz
 ![Status](https://img.shields.io/badge/Status-Stable-brightgreen)
-![Domoticz](https://img.shields.io/badge/Domoticz-2022%2B-blue)
+![Domoticz](https://img.shields.io/badge/Domoticz-recent%20stable-blue)
 ![Python](https://img.shields.io/badge/Python-3.7+-yellow)
 ![License](https://img.shields.io/badge/License-MIT-lightgrey)
 
@@ -19,12 +19,16 @@ The plugin currently supports the following
 
 ## 💻 Installation
 
+Requires a recent stable Domoticz that supports the extended plugin settings (named setting fields such as *Use HTTPS* and *Refresh interval*).
+
 ### 📦 Install the plugin
 1. Go in your Domoticz directory using a command line and open the plugins directory:
  ```cd domoticz/plugins```
 2. clone the plugin:
  ```git clone https://github.com/MadPatrick/domoticz_fullykiosk```
-2. Restart Domoticz:
+2. Install the Python dependency:
+ ```pip3 install -r domoticz_fullykiosk/requirements.txt```
+3. Restart Domoticz:
  ```sudo systemctl restart domoticz```
 
 ### ⚙️ Configure the Plugin
@@ -39,7 +43,7 @@ The plugin starts charging at a random level between 25% and 30%, stops at a ran
 
 The **Remote Admin password** is sent to the tablet as a URL parameter (that is how the Fully Kiosk API works). Enable **Use HTTPS** (and "Remote Administration via HTTPS" in Fully Kiosk) so it is not sent in plain text over your network.
 
-**Brightness** uses 0-100% in Domoticz and is converted to the 0-255 scale Fully Kiosk uses.
+**Brightness** uses 0-100% in Domoticz and is converted to the 0-255 scale Fully Kiosk uses. *Off* sets the brightness to 0, *On* restores the last level.
 
 ## 🔄 Update the plugin:
 When there an update of the plugin you can easlily do an update by:

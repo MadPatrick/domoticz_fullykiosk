@@ -56,6 +56,9 @@ class FakeFully(BaseHTTPRequestHandler):
 
     def do_GET(self):
         q = _query(self)
+        STATE["calls"] = STATE.get("calls", 0) + 1
+        if q.get("cmd") == "loadUrl":
+            STATE["loaded_url"] = q.get("url")
         if q.get("password") != STATE["password"]:
             # What Fully Kiosk sends for a wrong password: HTTP 200 + status Error
             return _reply(self, 200, {"status": "Error", "statustext": "Please login"})
@@ -170,6 +173,24 @@ class TestDevices(PluginTestCase):
         self.assertEqual(self.devices[2].sValue, "Off")
 
 
+class TestStartupAndLoadUrl(PluginTestCase):
+    def test_start_does_not_call_tablet(self):
+        self.assertEqual(STATE.get("calls", 0), 0)
+
+    def test_battery_logged_once_after_first_poll(self):
+        self.poll()
+        self.poll()
+        logged = [m for kind, m in Domoticz.LOG if "Current battery level" in m]
+        self.assertEqual(logged, ["Current battery level: 50%"])
+
+    def test_load_url_uses_cached_start_url(self):
+        self.poll()
+        STATE["calls"] = 0
+        self.plugin.onCommand(6, "On", 0, None)
+        self.assertEqual(STATE["calls"], 1)
+        self.assertEqual(STATE["loaded_url"], "http://dashboard")
+
+
 class TestWrongPassword(PluginTestCase):
     parameters = {"Password": "wrong"}
 
@@ -201,6 +222,15 @@ class TestBrightness(PluginTestCase):
         self.plugin.onCommand(7, "Set Level", 40, None)
         self.assertEqual(STATE["set_brightness"], "102")
         self.assertEqual(self.devices[7].sValue, "40")
+
+    def test_off_and_on_restore_last_level(self):
+        self.plugin.onCommand(7, "Set Level", 60, None)
+        self.plugin.onCommand(7, "Off", 0, None)
+        self.assertEqual(STATE["set_brightness"], "0")
+        self.assertEqual((self.devices[7].nValue, self.devices[7].sValue), (0, "60"))
+        self.plugin.onCommand(7, "On", 0, None)
+        self.assertEqual(STATE["set_brightness"], "153")
+        self.assertEqual((self.devices[7].nValue, self.devices[7].sValue), (2, "60"))
 
     def test_invalid_brightness_does_not_break_heartbeat(self):
         STATE["brightness"] = "n/a"
