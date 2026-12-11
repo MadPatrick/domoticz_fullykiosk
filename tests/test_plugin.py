@@ -8,6 +8,7 @@ running on localhost. No tablet or Domoticz installation is needed; only the
 `requests` package that the plugin itself uses.
 """
 import base64
+import datetime
 import importlib.util
 import json
 import os
@@ -34,6 +35,11 @@ def reset_state():
         "battery": 50,
         "brightness": 255,
         "charger": "Off",
+        # Relative to now: a fixed date made the 16 h charger backup fire
+        # once that date was more than 16 hours in the past.
+        "charger_last_update": (
+            datetime.datetime.now() - datetime.timedelta(minutes=5)
+        ).strftime("%Y-%m-%d %H:%M:%S"),
         "set_brightness": None,
         "domoticz_auth": None,
     })
@@ -85,7 +91,7 @@ class FakeDomoticzApi(BaseHTTPRequestHandler):
             return _reply(self, 401)
         q = _query(self)
         if q["param"] == "getdevices":
-            return _reply(self, 200, {"result": [{"Status": STATE["charger"], "LastUpdate": "2026-11-28 10:00:00"}]})
+            return _reply(self, 200, {"result": [{"Status": STATE["charger"], "LastUpdate": STATE["charger_last_update"]}]})
         STATE["charger"] = q["switchcmd"]
         return _reply(self, 200, {"status": "OK"})
 
