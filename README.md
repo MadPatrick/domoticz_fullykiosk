@@ -43,7 +43,9 @@ The plugin starts charging at a random level between 25% and 30%, stops at a ran
 
 The **Remote Admin password** is sent to the tablet as a URL parameter (that is how the Fully Kiosk API works). Enable **Use HTTPS** (and "Remote Administration via HTTPS" in Fully Kiosk) so it is not sent in plain text over your network.
 
-**Brightness** uses 0-100% in Domoticz and is converted to the 0-255 scale Fully Kiosk uses. *Off* sets the brightness to 0, *On* restores the last level.
+**Brightness** uses 0-100% in Domoticz and is converted to the 0-255 scale Fully Kiosk uses. *Off* sets the brightness to 0, *On* restores the last level. On Android, brightness 0 is the dimmest setting, not screen off; use the **Screen** switch to turn the screen off.
+
+**Upgrading from 1.1.x or older:** the plugin keeps using the old settings until you open the hardware in Domoticz and save it once with the new fields. After that, an empty field means empty (for example, an empty *Charger switch ID* turns charge control off).
 
 ## 🔄 Update the plugin:
 When there an update of the plugin you can easlily do an update by:
