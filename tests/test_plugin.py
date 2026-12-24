@@ -65,6 +65,12 @@ class FakeFully(BaseHTTPRequestHandler):
         STATE["calls"] = STATE.get("calls", 0) + 1
         if q.get("cmd") == "loadUrl":
             STATE["loaded_url"] = q.get("url")
+        if STATE.get("raw"):
+            handler = self
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(b"<html>Fully Remote Admin</html>")
+            return
         if q.get("password") != STATE["password"]:
             # What Fully Kiosk sends for a wrong password: HTTP 200 + status Error
             return _reply(self, 200, {"status": "Error", "statustext": "Please login"})
@@ -177,6 +183,59 @@ class TestDevices(PluginTestCase):
         self.assertEqual(self.devices[1].sValue, "On")
         self.assertEqual(self.devices[3].sValue, "50")
         self.assertEqual(self.devices[2].sValue, "Off")
+
+
+class TestSwitchUpdates(PluginTestCase):
+    def test_unchanged_switches_are_not_updated(self):
+        self.poll()
+        calls = []
+        for unit in (1, 2, 4, 5, 7):
+            dev = self.devices[unit]
+            original = dev.Update
+            dev.Update = (lambda original, unit: lambda **kw: (calls.append(unit), original(**kw)))(original, unit)
+        self.poll()
+        self.assertEqual(calls, [])
+
+    def test_changed_switch_is_updated(self):
+        self.poll()
+        STATE["brightness"] = 128
+        self.poll()
+        self.assertEqual(self.devices[7].sValue, "50")
+
+
+class TestNonJsonReply(PluginTestCase):
+    def test_html_reply_keeps_switches_and_skips_backup(self):
+        self.poll()
+        self.assertEqual(self.devices[1].sValue, "On")
+        STATE["raw"] = True
+        STATE["charger_last_update"] = "2020-01-01 00:00:00"
+        self.plugin._plugin.last_charger_off_time = 0
+        self.poll()
+        self.poll()
+        self.assertEqual(self.devices[1].sValue, "On", "screen must not be set Off")
+        self.assertEqual(STATE["charger"], "Off", "no backup: the tablet answered")
+        self.assertEqual(len([m for m in errors() if "no JSON" in m]), 1)
+
+
+class TestChargerBackup(PluginTestCase):
+    parameters = {"Port": "1"}  # nothing listens: tablet unreachable
+
+    def test_backup_after_16_hours_off(self):
+        STATE["charger_last_update"] = (
+            datetime.datetime.now() - datetime.timedelta(hours=17)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        self.poll()
+        self.assertEqual(STATE["charger"], "On")
+
+    def test_refreshed_last_update_does_not_block_backup(self):
+        self.poll()  # first sighting: Off since 5 minutes (LastUpdate)
+        self.assertEqual(STATE["charger"], "Off")
+        # A smart plug re-reports its state: LastUpdate is fresh again, but
+        # the switch has really been Off since 17 hours.
+        self.plugin._plugin.last_charger_off_time = time.time() - 17 * 3600
+        STATE["charger_last_update"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.poll()
+        self.assertEqual(STATE["charger"], "On")
 
 
 class TestStartupAndLoadUrl(PluginTestCase):
@@ -297,6 +356,15 @@ class TestShutdown(PluginTestCase):
         self.plugin._plugin.last_full_refresh = 0
         self.plugin.onHeartbeat()
         self.assertIsNone(self.plugin._plugin._fetch_thread)
+
+
+class TestNewLayoutIgnoresModeFields(PluginTestCase):
+    # Saved with the new layout, charger switch ID cleared; Mode2 still holds the old idx.
+    parameters = {"ChargerSwitchID": "", "Mode2": "5", "Mode6": "true"}
+
+    def test_empty_field_does_not_fall_back(self):
+        self.assertEqual(self.plugin._plugin.charger_device_idx, 0)
+        self.assertFalse(self.plugin._plugin.debug)
 
 
 class TestLegacyParameters(unittest.TestCase):

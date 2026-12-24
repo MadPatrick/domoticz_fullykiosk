@@ -1,8 +1,8 @@
 """
-<plugin key="FullyKiosk" name="Fully Kiosk plugin" author="MadPatrick" version="1.3.0" wikilink="https://www.fully-kiosk.com/" externallink="https://github.com/MadPatrick/domoticz_fullykiosk">
+<plugin key="FullyKiosk" name="Fully Kiosk plugin" author="MadPatrick" version="1.3.1" wikilink="https://www.fully-kiosk.com/" externallink="https://github.com/MadPatrick/domoticz_fullykiosk">
     <description>
         <h2>Fully Kiosk Browser</h2>
-        <p><strong>Version:</strong> 1.3.0</p>
+        <p><strong>Version:</strong> 1.3.1</p>
         <p>Controls and monitors a tablet running Fully Kiosk Browser through its Remote Admin API.</p>
         <h3>Features</h3>
         <ul>
@@ -62,21 +62,8 @@ import requests
 import time
 import threading
 import queue
-import warnings
-from contextlib import contextmanager
 
-from urllib3.exceptions import InsecureRequestWarning
-
-
-@contextmanager
-def _suppress_insecure_warning():
-    """Locally suppress the InsecureRequestWarning for a single request to the
-    tablet's own self-signed HTTPS listener, instead of disabling the
-    warning process-wide for the whole interpreter. warnings.catch_warnings()
-    changes interpreter-global state, so callers must hold _http_lock."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=InsecureRequestWarning)
-        yield
+import urllib3
 
 # ---------------------------
 # Unit constants
@@ -90,7 +77,24 @@ UNIT_LOADURL = 6
 UNIT_BRIGHTNESS = 7
 
 CHARGE_BACKUP_DELAY_SECONDS = 16 * 60 * 60
-WORKER_STOP_TIMEOUT = 12  # seconds; one tablet call + one Domoticz call at 5s each
+
+# (connect, read) timeouts in seconds for the tablet and the Domoticz API.
+HTTP_TIMEOUT = (3, 5)
+# One fetch cycle can still be in one request when onStop runs; the worker
+# checks the stop event before every following request.
+WORKER_STOP_TIMEOUT = sum(HTTP_TIMEOUT) + 2
+
+# Settings of the Extended Settings layout. While none of them has a value,
+# the hardware was not saved with this layout yet and the former Mode1-Mode6
+# fields are still used.
+NEW_LAYOUT_FIELDS = (
+    "UseHTTPS", "RefreshInterval", "ChargerSwitchID", "DomoticzHost",
+    "DomoticzPort", "DomoticzUsername", "EnableDebug",
+)
+
+# Switch devices, updated only when their value changes: every Update() of a
+# switch fires the event system and adds a switch-log entry.
+SWITCH_UNITS = (UNIT_SCREEN, UNIT_SCREENSAVER, UNIT_CHARGING, UNIT_MOTION, UNIT_BRIGHTNESS)
 
 
 def _percent_to_fully_brightness(percent):
@@ -132,14 +136,23 @@ class BasePlugin:
         self.start_url = ""          # from the last getDeviceInfo, for Load Start URL
         self.last_brightness = 100   # last non-zero dimmer level, for Brightness On
         self.startup_battery_logged = False
+        self.raw_reply_logged = False
 
         # Reuse TCP connections instead of opening a new one per request.
         # requests.Session is not guaranteed thread-safe and api_call() also
         # updates the connection-error bookkeeping, while it is called from
-        # both the heartbeat worker and onCommand, so every HTTP call goes
-        # through _http_lock.
+        # both the heartbeat worker and onCommand, so every tablet call goes
+        # through _http_lock. The Domoticz API has its own Session and lock,
+        # so a command never waits for the charge control's Domoticz calls.
         self.http = requests.Session()
         self._http_lock = threading.RLock()
+        self.domoticz_http = requests.Session()
+        self._domoticz_lock = threading.Lock()
+        # True when the last tablet reply was a Fully "status: Error" (wrong
+        # password, Remote Admin off): the tablet is reachable, so the
+        # charger backup for an unreachable tablet must not run.
+        self.last_reply_rejected = False
+        self.legacy_layout = False
 
         self.use_https = False
         self.api_base_url = ""
@@ -196,6 +209,15 @@ class BasePlugin:
         else:
             Domoticz.Error(f"Unable to load icon pack '{_ZIP_FILE}.zip'")
 
+    def _update_switch(self, unit, nvalue, svalue):
+        """Update a device if it exists; a switch only when its value changes."""
+        if unit not in Devices:
+            return
+        device = Devices[unit]
+        if unit in SWITCH_UNITS and device.nValue == nvalue and device.sValue == svalue:
+            return
+        device.Update(nValue=nvalue, sValue=svalue)
+
     def _apply_device_icon(self):
         if not self.imageID:
             return
@@ -213,12 +235,13 @@ class BasePlugin:
     def _read_migrated_parameter(self, field, legacy_field, default=""):
         """Read a named setting, falling back to its former Mode field.
 
-        Empty defaults on the new settings make existing Domoticz hardware
-        configurations continue to work until they are saved with the new
-        field names.
+        The fallback is only used while the hardware has not been saved with
+        the new field names yet (self.legacy_layout). After that an empty field
+        means empty: otherwise clearing e.g. the charger switch ID would pick
+        up the old Mode2 value and keep charge control on.
         """
         raw = Parameters.get(field, "")
-        if legacy_field and (raw is None or str(raw).strip() == ""):
+        if self.legacy_layout and legacy_field and (raw is None or str(raw).strip() == ""):
             raw = Parameters.get(legacy_field, "")
         if raw is None or str(raw).strip() == "":
             return default
@@ -253,6 +276,11 @@ class BasePlugin:
     def onStart(self):
         self._stop_event.clear()
         Domoticz.Log(f"Starting Plugin version {Parameters['Version']}")
+        self.legacy_layout = not any(
+            str(Parameters.get(field, "") or "").strip() for field in NEW_LAYOUT_FIELDS
+        )
+        if self.legacy_layout:
+            Domoticz.Log("Using the former Mode settings; open and save the hardware once to switch to the new settings.")
 
         self._load_device_icon()
 
@@ -263,6 +291,10 @@ class BasePlugin:
         self.use_https = self._read_migrated_boolean_parameter(
             "UseHTTPS", "Mode5"
         )
+        if self.use_https:
+            # Tablet's own self-signed HTTPS listener - no CA to verify against.
+            # Each plugin has its own interpreter, so this doesn't affect others.
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         scheme = "https" if self.use_https else "http"
         self.api_base_url = f"{scheme}://{self.base_url}:{self.port}"
         self.debug = self._read_migrated_boolean_parameter(
@@ -354,13 +386,9 @@ class BasePlugin:
         self.log(f"API call: {url} params={safe_params}")
 
         with self._http_lock:
+            self.last_reply_rejected = False
             try:
-                if self.use_https:
-                    # Tablet's own self-signed HTTPS listener - no CA to verify against.
-                    with _suppress_insecure_warning():
-                        r = self.http.get(url, params=params, timeout=5, verify=False)
-                else:
-                    r = self.http.get(url, params=params, timeout=5)
+                r = self.http.get(url, params=params, timeout=HTTP_TIMEOUT, verify=not self.use_https)
                 r.raise_for_status()
             except Exception as e:
                 self._handle_connection_failure(e)
@@ -385,6 +413,7 @@ class BasePlugin:
             self.log(f"API response: {data}")
             if isinstance(data, dict) and str(data.get("status", "")).lower() == "error":
                 reason = str(data.get("statustext") or "unknown error")
+                self.last_reply_rejected = True
                 if self.api_error_logged != reason:
                     Domoticz.Error(f"Fully Kiosk rejected '{cmd}': {reason}")
                     self.api_error_logged = reason
@@ -444,8 +473,10 @@ class BasePlugin:
         url = f"http://{self.domoticz_api_host}:{self.domoticz_api_port}/json.htm"
         try:
             self.log(f"Domoticz API call: {url} params={params}")
-            with self._http_lock:
-                r = self.http.get(url, params=params, timeout=5, auth=self.domoticz_api_auth)
+            if self._stop_event.is_set():
+                return None
+            with self._domoticz_lock:
+                r = self.domoticz_http.get(url, params=params, timeout=HTTP_TIMEOUT, auth=self.domoticz_api_auth)
             r.raise_for_status()
             data = r.json()
             self.charger_api_error_logged = False
@@ -523,24 +554,24 @@ class BasePlugin:
         state = self.charger_state_from_info(info)
 
         if state:
-            self.charger_state = state
             if state == "Off":
-                last_update = self.parse_domoticz_datetime(info.get("LastUpdate")) if info else None
-                if last_update:
-                    self.last_charger_off_time = last_update.timestamp()
-                elif self.last_charger_off_time is None:
-                    self.last_charger_off_time = time.time()
+                # Remember when the switch went Off, once. LastUpdate is only
+                # used as the starting point when the plugin first sees the
+                # switch Off: smart plugs often re-report their state, which
+                # refreshes LastUpdate and would keep the backup from firing.
+                if self.charger_state != "Off" or self.last_charger_off_time is None:
+                    last_update = self.parse_domoticz_datetime(info.get("LastUpdate")) if info else None
+                    if self.charger_state is None and last_update:
+                        self.last_charger_off_time = last_update.timestamp()
+                    else:
+                        self.last_charger_off_time = time.time()
             else:
                 self.last_charger_off_time = None
+            self.charger_state = state
 
         return state, info
 
     def charger_off_age_seconds(self, info):
-        if info:
-            last_update = self.parse_domoticz_datetime(info.get("LastUpdate"))
-            if last_update:
-                return max(0, (datetime.datetime.now() - last_update).total_seconds())
-
         if self.last_charger_off_time is not None:
             return max(0, time.time() - self.last_charger_off_time)
 
@@ -793,11 +824,16 @@ class BasePlugin:
         bundle = {}
         try:
             info = self.api_call("getDeviceInfo", {"type":"json"})
+            if isinstance(info, dict) and "raw" in info:
+                # HTTP 2xx but no JSON (e.g. an HTML page): no device info.
+                bundle["raw_reply"] = True
+                info = None
             bundle["info"] = info
             if self._stop_event.is_set():
                 return
             if not info:
-                self.handle_charger_backup()
+                if not self.last_reply_rejected and "raw_reply" not in bundle:
+                    self.handle_charger_backup()
             else:
                 battery_level = self._battery_level_from_info(info)
                 if battery_level is None:
@@ -822,8 +858,14 @@ class BasePlugin:
 
         info = bundle.get("info")
         if not info:
-            self.log("No data from Fully Kiosk received.")
+            if bundle.get("raw_reply"):
+                if not self.raw_reply_logged:
+                    Domoticz.Error("Fully Kiosk sent no JSON device info; check the Remote Admin settings and Fully version.")
+                    self.raw_reply_logged = True
+            else:
+                self.log("No data from Fully Kiosk received.")
             return
+        self.raw_reply_logged = False
 
         if "battery_error" in bundle:
             Domoticz.Error(f"Invalid battery level received from Fully Kiosk: {bundle['battery_error']}")
@@ -832,13 +874,13 @@ class BasePlugin:
         # Screen
         if UNIT_SCREEN in Devices:
             screen_on = info.get("screenOn", False)
-            Devices[UNIT_SCREEN].Update(nValue=1 if screen_on else 0, sValue="On" if screen_on else "Off")
+            self._update_switch(UNIT_SCREEN, 1 if screen_on else 0, "On" if screen_on else "Off")
             self.log(f"Screen: {screen_on}")
 
         # Screensaver
         if UNIT_SCREENSAVER in Devices:
             screensaver_on = info.get("isInScreensaver", False)
-            Devices[UNIT_SCREENSAVER].Update(nValue=1 if screensaver_on else 0, sValue="On" if screensaver_on else "Off")
+            self._update_switch(UNIT_SCREENSAVER, 1 if screensaver_on else 0, "On" if screensaver_on else "Off")
             self.log(f"Screensaver: {screensaver_on}")
 
         self.start_url = info.get("startUrl", "") or self.start_url
@@ -855,13 +897,13 @@ class BasePlugin:
         # Charging
         if UNIT_CHARGING in Devices:
             charging = info.get("isPlugged", False)
-            Devices[UNIT_CHARGING].Update(nValue=1 if charging else 0, sValue="On" if charging else "Off")
+            self._update_switch(UNIT_CHARGING, 1 if charging else 0, "On" if charging else "Off")
             self.log(f"Charging: {charging}")
 
         # Motion
         if UNIT_MOTION in Devices:
             motion_on = info.get("motionDetectionEnabled", info.get("motionDetectorStarted", False))
-            Devices[UNIT_MOTION].Update(nValue=1 if motion_on else 0, sValue="On" if motion_on else "Off")
+            self._update_switch(UNIT_MOTION, 1 if motion_on else 0, "On" if motion_on else "Off")
             self.log(f"Motion: {motion_on}")
 
         # Brightness (Fully reports 0-255, the Domoticz dimmer is 0-100)
@@ -873,9 +915,10 @@ class BasePlugin:
             else:
                 if brightness > 0:
                     self.last_brightness = brightness
-                Devices[UNIT_BRIGHTNESS].Update(
-                    nValue=2 if brightness > 0 else 0,
-                    sValue=str(brightness if brightness > 0 else self.last_brightness),
+                self._update_switch(
+                    UNIT_BRIGHTNESS,
+                    2 if brightness > 0 else 0,
+                    str(brightness if brightness > 0 else self.last_brightness),
                 )
                 self.log(f"Brightness: {brightness}%")
 
@@ -889,11 +932,15 @@ class BasePlugin:
             if thread.is_alive():
                 Domoticz.Error("Fetch worker did not stop within the shutdown timeout.")
         self._fetch_thread = None
-        try:
-            with self._http_lock:
-                self.http.close()
-        except Exception:
-            pass
+        # Never wait without a limit for a worker still stuck in a request.
+        for lock, session in ((self._http_lock, self.http), (self._domoticz_lock, self.domoticz_http)):
+            if lock.acquire(timeout=2):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                finally:
+                    lock.release()
         Domoticz.Log("Plugin stopped")
 
 
